@@ -19,6 +19,8 @@ pub enum Error {
     TruncatedDeviceInfo { length: usize },
     MissingCharacteristic { uuid: Uuid },
     InvalidSavedState,
+    NotWorn,
+    MeasurementFailed,
 }
 
 impl fmt::Display for Error {
@@ -55,6 +57,8 @@ impl fmt::Display for Error {
             }
             Error::EmptyPayload => write!(formatter, "reply payload is empty"),
             Error::InvalidSavedState => write!(formatter, "saved state is not an sma login"),
+            Error::NotWorn => write!(formatter, "the watch is not worn"),
+            Error::MeasurementFailed => write!(formatter, "the watch could not measure"),
             Error::UtcOffsetOutOfRange { minutes } => {
                 write!(
                     formatter,
