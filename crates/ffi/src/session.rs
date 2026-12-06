@@ -147,14 +147,6 @@ impl SyncSettings {
             clock: system_now,
         })
     }
-
-    /// Refuses a live measurement for a driver that only reads the history.
-    pub(crate) fn require_history(&self) -> Result<(), SessionError> {
-        match self.live_measurement {
-            Some(measurement) => Err(SessionError::UnsupportedMeasurement { measurement }),
-            None => Ok(()),
-        }
-    }
 }
 
 /// Before 1970 reads as 1970, after 2106 as 2106; `UnixSeconds` holds no wider range.
@@ -487,21 +479,6 @@ mod tests {
         assert_eq!(
             moyoung_session().stop().map(|progress| progress.finished),
             Ok(true)
-        );
-    }
-
-    #[test]
-    fn refuses_a_live_measurement_where_only_history_is_read() {
-        let settings = SyncSettings {
-            live_measurement: Some(LiveMeasurement::Stress),
-            ..SETTINGS
-        };
-
-        assert_eq!(
-            settings.require_history(),
-            Err(SessionError::UnsupportedMeasurement {
-                measurement: LiveMeasurement::Stress
-            })
         );
     }
 

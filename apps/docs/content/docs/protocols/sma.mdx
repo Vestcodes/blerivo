@@ -19,9 +19,17 @@ Found in boAt Mercury, Primia, Wave, Lunar, Ultima, Solaris and Enigma watches. 
 - Stress
 - Heart rate variability
 
+## What it streams
+
+- Heart rate
+
 ## How a sync runs
 
 Subscribe, raise the MTU, bind or log in, set the clock, then read and delete each history.
+
+A live session runs the same steps up to the clock, then starts the watch's heart-rate measurement. The watch pushes
+each heart rate, which the session acknowledges and dates by the clock. Stopping pauses the measurement, as the vendor
+app does, and finishes once the watch answers.
 
 ## Constructor
 
@@ -33,7 +41,14 @@ It takes only `settings` and `saved_state`.
 
 ## Limits
 
-- Live mode is not supported: every `live_measurement` fails with `UnsupportedMeasurement`. The facts give a live heart-rate push, but name no command that starts it and say the vendor app never enables it, so the session cannot ask the watch for one.
+- Live mode streams only heart rate. Every other measurement fails with `UnsupportedMeasurement`.
+- The session does not check the watch's real-time measurement flag, as a login carries no device info. A watch
+  without it may send no readings.
+- A heart rate of 0 is skipped. The time on each push is not read, as the vendor app ignores it.
+- The measurement ends when the watch reports it done. A not-worn state fails the session, and so does a paused state
+  more than a second after the start.
+- The vendor app gives up when no heart rate comes for 120 s, or 50 s on RN01 and RN06 rings. The session leaves that
+  timeout to the app.
 - The first connect binds; every later one logs in with what the bind returned, so keep the saved state.
 - Each history is deleted from the watch once it is read.
 - Sleep is scored per night from noon to noon. A night split across two syncs is scored without its earlier part,
