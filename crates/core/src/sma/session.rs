@@ -1,18 +1,21 @@
 use super::Error;
 use super::commands::{
-    BoundWatch, DeviceId, decode_bound_watch, decode_status, identity_create_request,
-    is_acknowledged_push, is_device_info, session_create_request, set_time_request,
-    set_time_zone_request,
+    BoundWatch, DeviceId, MeasurementState, decode_bound_watch, decode_measurement_state,
+    decode_status, heart_rate_measurement_start_request, heart_rate_measurement_stop_request,
+    identity_create_request, is_acknowledged_push, is_device_info, is_real_time_heart_rate,
+    session_create_request, set_time_request, set_time_zone_request,
 };
 use super::frame::{Frame, FrameAssembler};
 use super::link::Link;
-use super::records::ActivityRecord;
+use super::records::{ActivityRecord, decode_heart_rate_records};
 use super::state::SyncState;
 use super::sync::HistorySync;
+use crate::readings::{Measurement, Sample};
 use crate::session::{
-    Characteristic, Event, Progress, Request, SavedState, Session, SessionError, Uuid,
+    Characteristic, Clock, Event, LiveMeasurement, LiveSettings, Progress, Request, SavedState,
+    Session, SessionError, UnsupportedMeasurement, Uuid,
 };
-use crate::time::{LocalDateTime, UtcOffset};
+use crate::time::{LocalDateTime, UnixSeconds, UtcOffset};
 
 const SERVICE: Uuid = Uuid(0x6E40_0001_B5A3_F393_E0A9_E50E_24DC_CA9E);
 const COMMANDS: Characteristic = Characteristic {
@@ -25,6 +28,9 @@ const REPLIES: Characteristic = Characteristic {
 };
 const SETTLE_AFTER_SUBSCRIBING_MS: u32 = 1_000;
 const REQUESTED_MTU: u16 = 512;
+/// The vendor reads a paused state as failed only more than a second after the start.
+const PAUSE_IGNORED_FOR_SECONDS: u32 = 1;
+const NO_HEART_RATE: u8 = 0;
 
 /// The first connect binds; every later one logs in with what the bind returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,13 +61,28 @@ pub struct SessionConfig {
     pub last_activity: Option<ActivityRecord>,
 }
 
-/// One SMA history sync: subscribe, raise the MTU, bind or log in, set the clock, then read and delete each history.
+/// One SMA history sync: subscribe, raise the MTU, bind or log in, set the clock, then read and delete each history;
+/// or measure heart rate until stopped.
 pub struct SmaSession {
     config: SessionConfig,
+    purpose: Purpose,
     replies: FrameAssembler,
     step: Step,
     bound_watch: Option<BoundWatch>,
     last_activity: Option<ActivityRecord>,
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    History,
+    LiveHeartRate(Clock),
+}
+
+/// A running heart-rate measurement, and when it started by the clock that dates its readings.
+#[derive(Clone, Copy)]
+struct LiveHeartRate {
+    clock: Clock,
+    started_at: UnixSeconds,
 }
 
 enum Step {
@@ -72,6 +93,9 @@ enum Step {
     SettingTimeZone(Link, HistorySync),
     SettingTime(Link, HistorySync),
     Syncing(Link, HistorySync),
+    Streaming(Link, LiveHeartRate),
+    /// The stop waits for the watch's reply.
+    Closing(Link),
     Finished,
 }
 
@@ -80,11 +104,23 @@ type Advance = Result<(Step, Progress), SessionError>;
 impl SmaSession {
     pub fn new(config: SessionConfig) -> Self {
         SmaSession {
+            purpose: Purpose::History,
             replies: FrameAssembler::default(),
             step: Step::AwaitingServices,
             bound_watch: config.pairing.bound_watch(),
             last_activity: config.last_activity,
             config,
+        }
+    }
+
+    /// Measures heart rate after the same handshake until stopped or the watch ends it; nothing else streams.
+    pub fn live(config: SessionConfig, live: LiveSettings) -> Result<Self, UnsupportedMeasurement> {
+        match live.measurement {
+            LiveMeasurement::HeartRate => Ok(SmaSession {
+                purpose: Purpose::LiveHeartRate(live.clock),
+                ..Self::new(config)
+            }),
+            unsupported => Err(UnsupportedMeasurement(unsupported)),
         }
     }
 
@@ -166,11 +202,13 @@ impl SmaSession {
                 self.set_time(link, history)
             }
             Step::SettingTime(link, history) if link.is_answered_by(frame) => {
-                request_history(link, history)
+                self.time_set(link, history)
             }
             Step::Syncing(link, history) if link.is_answered_by(frame) => {
                 self.take_history_reply(link, history, frame)
             }
+            Step::Streaming(link, heart_rate) => take_live_frame(link, heart_rate, frame),
+            Step::Closing(link) if link.is_answered_by(frame) => Ok((Step::Finished, finished())),
             step => unchanged(step),
         }
     }
@@ -194,6 +232,13 @@ impl SmaSession {
     fn set_time(&self, mut link: Link, history: HistorySync) -> Advance {
         let requests = link.request(set_time_request(self.config.now)?);
         Ok((Step::SettingTime(link, history), requesting(requests)))
+    }
+
+    fn time_set(&self, link: Link, history: HistorySync) -> Advance {
+        match self.purpose {
+            Purpose::History => request_history(link, history),
+            Purpose::LiveHeartRate(clock) => start_heart_rate(link, clock),
+        }
     }
 
     fn take_history_reply(
@@ -233,6 +278,37 @@ impl Session for SmaSession {
         };
         Some(state.to_saved_state())
     }
+
+    /// A heart-rate measurement closes once the watch answers its stop; anything else ends at once.
+    fn stop(&mut self) -> Result<Progress, SessionError> {
+        let Step::Streaming(mut link, _) = std::mem::replace(&mut self.step, Step::Finished) else {
+            return Ok(finished());
+        };
+        let requests = link.request(heart_rate_measurement_stop_request());
+        self.step = Step::Closing(link);
+        Ok(requesting(requests))
+    }
+}
+
+impl LiveHeartRate {
+    fn has_settled(&self) -> bool {
+        (self.clock)().0.saturating_sub(self.started_at.0) > PAUSE_IGNORED_FOR_SECONDS
+    }
+
+    /// The watch's time is not read, as the vendor app ignores it on this push.
+    fn samples(&self, push: &Frame) -> Result<Vec<Sample>, Error> {
+        let now = (self.clock)();
+        let samples = decode_heart_rate_records(&push.payload)?
+            .into_iter()
+            .filter(|record| record.bpm != NO_HEART_RATE)
+            .map(|record| Sample {
+                start: now,
+                end: now,
+                measurement: Measurement::HeartRate { bpm: record.bpm },
+            })
+            .collect();
+        Ok(samples)
+    }
 }
 
 impl Step {
@@ -242,7 +318,9 @@ impl Step {
             | Step::LoggingIn(link, _)
             | Step::SettingTimeZone(link, _)
             | Step::SettingTime(link, _)
-            | Step::Syncing(link, _) => Some(link),
+            | Step::Syncing(link, _)
+            | Step::Streaming(link, _)
+            | Step::Closing(link) => Some(link),
             Step::AwaitingServices | Step::ExchangingMtu | Step::Finished => None,
         }
     }
@@ -274,6 +352,38 @@ fn request_history(mut link: Link, history: HistorySync) -> Advance {
     }
 }
 
+fn start_heart_rate(mut link: Link, clock: Clock) -> Advance {
+    let requests = link.request(heart_rate_measurement_start_request());
+    let heart_rate = LiveHeartRate {
+        clock,
+        started_at: clock(),
+    };
+    Ok((Step::Streaming(link, heart_rate), requesting(requests)))
+}
+
+/// Pushes carry the heart rate; a state the watch sends ends the measurement, or fails it.
+fn take_live_frame(link: Link, heart_rate: LiveHeartRate, frame: &Frame) -> Advance {
+    match decode_measurement_state(frame) {
+        Some(MeasurementState::Done) => Ok((Step::Finished, finished())),
+        Some(MeasurementState::NotWorn) => Err(Error::NotWorn.into()),
+        Some(MeasurementState::Failed) if heart_rate.has_settled() => {
+            Err(Error::MeasurementFailed.into())
+        }
+        Some(MeasurementState::Started | MeasurementState::Failed) => {
+            unchanged(Step::Streaming(link, heart_rate))
+        }
+        None if is_real_time_heart_rate(frame) => {
+            let samples = heart_rate.samples(frame)?;
+            let progress = Progress {
+                samples,
+                ..Progress::default()
+            };
+            Ok((Step::Streaming(link, heart_rate), progress))
+        }
+        None => unchanged(Step::Streaming(link, heart_rate)),
+    }
+}
+
 fn require(characteristics: &[Characteristic], wanted: Characteristic) -> Result<(), Error> {
     characteristics
         .contains(&wanted)
@@ -301,10 +411,11 @@ fn finished() -> Progress {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
-    use crate::readings::{Measurement, Sample, SleepStage};
+    use crate::readings::SleepStage;
     use crate::sma::SleepAlgorithm;
-    use crate::time::UnixSeconds;
 
     const NOVEMBER_28_2026_7_PM: LocalDateTime = LocalDateTime {
         year: 2026,
@@ -778,6 +889,208 @@ mod tests {
             end: UnixSeconds(end),
             measurement,
         }
+    }
+
+    const LIVE_START_SECONDS: u32 = 1_796_000_000;
+    const HEART_RATE_MEASUREMENT_START: [u8; 10] =
+        [0xAB, 0x01, 0x00, 0x04, 0xD6, 0x21, 0x02, 0x36, 0x00, 0x81];
+    const HEART_RATE_MEASUREMENT_STOP: [u8; 10] =
+        [0xAB, 0x01, 0x00, 0x04, 0x86, 0x21, 0x02, 0x36, 0x00, 0x41];
+    const HEART_RATE_MEASUREMENT_STOPPED: [u8; 9] =
+        [0xAB, 0x11, 0x00, 0x03, 0x60, 0xB6, 0x02, 0x36, 0x00];
+    const HEART_RATE_72_PUSH: [u8; 15] = [
+        0xAB, 0x01, 0x00, 0x09, 0x25, 0xAE, 0x02, 0x24, 0x00, 0x32, 0x9E, 0x98, 0x00, 0x48, 0x00,
+    ];
+    const HEART_RATE_0_PUSH: [u8; 15] = [
+        0xAB, 0x01, 0x00, 0x09, 0x25, 0x98, 0x02, 0x24, 0x00, 0x32, 0x9E, 0x98, 0x00, 0x00, 0x00,
+    ];
+    const HEART_RATE_PUSH_ACK: [u8; 9] = [0xAB, 0x11, 0x00, 0x03, 0xC0, 0xBA, 0x02, 0x24, 0x00];
+    /// The facts leave open the key flag the watch sends its states with; any but UPDATE is read.
+    const MEASUREMENT_DONE: [u8; 10] = [0xAB, 0x01, 0x00, 0x04, 0xB6, 0x2D, 0x02, 0x36, 0x10, 0x01];
+    const MEASUREMENT_PAUSED: [u8; 10] =
+        [0xAB, 0x01, 0x00, 0x04, 0x46, 0x2C, 0x02, 0x36, 0x10, 0x41];
+    const MEASUREMENT_NOT_WORN: [u8; 10] =
+        [0xAB, 0x01, 0x00, 0x04, 0xE6, 0x2D, 0x02, 0x36, 0x10, 0xC1];
+
+    thread_local! {
+        static SECONDS_SINCE_START: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn live_clock() -> UnixSeconds {
+        UnixSeconds(LIVE_START_SECONDS + SECONDS_SINCE_START.with(Cell::get))
+    }
+
+    fn live_session(measurement: LiveMeasurement) -> Result<SmaSession, UnsupportedMeasurement> {
+        let live = LiveSettings {
+            measurement,
+            clock: live_clock,
+        };
+        SmaSession::live(returning_watch(), live)
+    }
+
+    /// A live heart-rate session as the watch answers the time, before the measurement starts.
+    fn time_set_live_session() -> SmaSession {
+        SECONDS_SINCE_START.with(|seconds| seconds.set(0));
+        let mut session = live_session(LiveMeasurement::HeartRate).expect("heart rate streams");
+        for event in [
+            Event::Connected {
+                characteristics: vec![COMMANDS, REPLIES],
+            },
+            Event::MtuChanged { mtu: 247 },
+            notified(&LOGIN_ACCEPTED),
+            notified(&TIME_ZONE_SET),
+        ] {
+            session.handle(event).expect("the handshake goes through");
+        }
+        session
+    }
+
+    fn streaming_session() -> SmaSession {
+        let mut session = time_set_live_session();
+        session
+            .handle(notified(&TIME_SET))
+            .expect("the measurement starts");
+        session
+    }
+
+    #[test]
+    fn starts_a_heart_rate_measurement_once_the_time_is_set() {
+        let mut session = time_set_live_session();
+
+        assert_eq!(
+            requests_after(&mut session, &TIME_SET),
+            Some(vec![write(&HEART_RATE_MEASUREMENT_START)])
+        );
+    }
+
+    #[test]
+    fn dates_a_pushed_heart_rate_by_the_clock() {
+        let mut session = streaming_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&HEART_RATE_72_PUSH))
+                .map(|progress| progress.samples)
+                .ok(),
+            Some(vec![Sample {
+                start: live_clock(),
+                end: live_clock(),
+                measurement: Measurement::HeartRate { bpm: 72 },
+            }])
+        );
+    }
+
+    #[test]
+    fn acknowledges_a_pushed_heart_rate() {
+        let mut session = streaming_session();
+
+        assert_eq!(
+            requests_after(&mut session, &HEART_RATE_72_PUSH),
+            Some(vec![write(&HEART_RATE_PUSH_ACK)])
+        );
+    }
+
+    #[test]
+    fn gives_no_heart_rate_for_a_push_of_0() {
+        let mut session = streaming_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&HEART_RATE_0_PUSH))
+                .map(|progress| progress.samples)
+                .ok(),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn finishes_when_the_watch_reports_the_measurement_done() {
+        let mut session = streaming_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&MEASUREMENT_DONE))
+                .map(|progress| progress.finished)
+                .ok(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn fails_when_the_watch_reports_it_is_not_worn() {
+        let mut session = streaming_session();
+
+        assert_eq!(
+            sma_error(session.handle(notified(&MEASUREMENT_NOT_WORN))),
+            Some(Error::NotWorn)
+        );
+    }
+
+    #[test]
+    fn ignores_a_paused_state_within_a_second_of_the_start() {
+        let mut session = streaming_session();
+        SECONDS_SINCE_START.with(|seconds| seconds.set(1));
+
+        assert_eq!(
+            session
+                .handle(notified(&MEASUREMENT_PAUSED))
+                .map(|progress| progress.finished)
+                .ok(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn fails_a_measurement_the_watch_pauses_later() {
+        let mut session = streaming_session();
+        SECONDS_SINCE_START.with(|seconds| seconds.set(2));
+
+        assert_eq!(
+            sma_error(session.handle(notified(&MEASUREMENT_PAUSED))),
+            Some(Error::MeasurementFailed)
+        );
+    }
+
+    #[test]
+    fn pauses_the_measurement_once_stopped_while_streaming() {
+        let mut session = streaming_session();
+
+        assert_eq!(
+            session.stop().map(|progress| progress.requests).ok(),
+            Some(vec![write(&HEART_RATE_MEASUREMENT_STOP)])
+        );
+    }
+
+    #[test]
+    fn finishes_once_the_watch_answers_the_stop() {
+        let mut session = streaming_session();
+        session.stop().expect("the stop goes out");
+
+        assert_eq!(
+            session
+                .handle(notified(&HEART_RATE_MEASUREMENT_STOPPED))
+                .map(|progress| progress.finished)
+                .ok(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn finishes_at_once_when_stopped_before_streaming() {
+        let mut session = live_session(LiveMeasurement::HeartRate).expect("heart rate streams");
+
+        assert_eq!(
+            session.stop().map(|progress| progress.finished).ok(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn refuses_a_live_measurement_sma_cannot_stream() {
+        assert_eq!(
+            live_session(LiveMeasurement::Stress).err(),
+            Some(UnsupportedMeasurement(LiveMeasurement::Stress))
+        );
     }
 
     #[test]

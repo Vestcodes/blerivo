@@ -7,6 +7,7 @@ const TIME_KEY: u8 = 0x01;
 const TIME_ZONE_KEY: u8 = 0x02;
 const BATTERY_KEY: u8 = 0x03;
 const REAL_TIME_HEART_RATE_KEY: u8 = 0x24;
+const REALTIME_MEASUREMENT_KEY: u8 = 0x36;
 const IDENTITY_KEY: u8 = 0x01;
 const SESSION_KEY: u8 = 0x02;
 const DEVICE_YEAR_EPOCH: u16 = 2000;
@@ -22,12 +23,30 @@ const STRINGS_AFTER_DATA_KEYS: usize = 5;
 const FIXED_FIELDS_LENGTH: usize = 4;
 /// The third feature byte after the classic address, behind hide_digital_power and show_anti_lost_switch.
 const SLEEP_ALGORITHM_FEATURE: usize = 2;
-const ACKNOWLEDGED_PUSHES: [(u8, u8); 4] = [
+const ACKNOWLEDGED_PUSHES: [(u8, u8); 5] = [
     (CONNECT_COMMAND, IDENTITY_KEY),
     (SETTING_COMMAND, TIME_KEY),
     (SETTING_COMMAND, BATTERY_KEY),
     (SETTING_COMMAND, REAL_TIME_HEART_RATE_KEY),
+    (SETTING_COMMAND, REALTIME_MEASUREMENT_KEY),
 ];
+/// The measurement byte holds the state in bits 7 and 6, then one bit per measurement.
+const MEASUREMENT_STATE_SHIFT: u32 = 6;
+const HEART_RATE_MEASUREMENT_BIT: u8 = 0b0000_0001;
+const DONE_STATE: u8 = 0;
+const PAUSE_STATE: u8 = 1;
+const START_STATE: u8 = 2;
+
+/// A state the watch sends about a running measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasurementState {
+    Done,
+    /// PAUSE, which from the watch means the measurement failed.
+    Failed,
+    Started,
+    /// STOP_TIP, the last state the two bits can hold.
+    NotWorn,
+}
 
 /// The id a bind registers and every later login repeats; the watch takes it as a signed 32-bit value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +185,47 @@ pub fn set_time_request(time: LocalDateTime) -> Result<Vec<u8>, Error> {
             time.second,
         ],
     )
+}
+
+/// Starts the heart-rate measurement, whose readings the watch pushes on REAL_TIME_HEART_RATE.
+pub fn heart_rate_measurement_start_request() -> Vec<u8> {
+    heart_rate_measurement_request(START_STATE)
+}
+
+/// Pauses the heart-rate measurement, which is how the vendor app stops it.
+pub fn heart_rate_measurement_stop_request() -> Vec<u8> {
+    heart_rate_measurement_request(PAUSE_STATE)
+}
+
+fn heart_rate_measurement_request(state: u8) -> Vec<u8> {
+    let measurement = state << MEASUREMENT_STATE_SHIFT | HEART_RATE_MEASUREMENT_BIT;
+    request_frame(
+        SETTING_COMMAND,
+        REALTIME_MEASUREMENT_KEY,
+        KeyFlag::Update,
+        &[measurement],
+    )
+    .expect("a one-byte payload always fits a frame")
+}
+
+/// A measurement state the watch sends; the vendor reads none flagged UPDATE, as those answer the phone.
+pub fn decode_measurement_state(frame: &Frame) -> Option<MeasurementState> {
+    let is_watch_state = !frame.is_reply
+        && frame.command == SETTING_COMMAND
+        && frame.key == REALTIME_MEASUREMENT_KEY
+        && frame.key_flag != KeyFlag::Update as u8;
+    let measurement = frame.payload.first().filter(|_| is_watch_state)?;
+    Some(match measurement >> MEASUREMENT_STATE_SHIFT {
+        DONE_STATE => MeasurementState::Done,
+        PAUSE_STATE => MeasurementState::Failed,
+        START_STATE => MeasurementState::Started,
+        _ => MeasurementState::NotWorn,
+    })
+}
+
+/// The heart rate the watch pushes while a heart-rate measurement runs, in the layout of a heart rate record.
+pub fn is_real_time_heart_rate(frame: &Frame) -> bool {
+    !frame.is_reply && frame.command == SETTING_COMMAND && frame.key == REAL_TIME_HEART_RATE_KEY
 }
 
 pub fn battery_request() -> Vec<u8> {
@@ -386,6 +446,60 @@ mod tests {
             0x11,
             0x02,
             0x03,
+            KeyFlag::Read
+        )));
+    }
+
+    fn measurement_frame(key_flag: KeyFlag, measurement: u8) -> Frame {
+        let bytes = request_frame(0x02, 0x36, key_flag, &[measurement]).unwrap();
+        decode_frame(&bytes).unwrap()
+    }
+
+    #[test]
+    fn builds_the_documented_heart_rate_measurement_start() {
+        assert_eq!(
+            heart_rate_measurement_start_request(),
+            [0xAB, 0x01, 0x00, 0x04, 0xD6, 0x21, 0x02, 0x36, 0x00, 0x81]
+        );
+    }
+
+    #[test]
+    fn builds_the_documented_heart_rate_measurement_stop() {
+        assert_eq!(
+            heart_rate_measurement_stop_request(),
+            [0xAB, 0x01, 0x00, 0x04, 0x86, 0x21, 0x02, 0x36, 0x00, 0x41]
+        );
+    }
+
+    #[test]
+    fn reads_the_state_from_the_top_two_bits() {
+        assert_eq!(
+            [0x01, 0x41, 0x81, 0xC1].map(|measurement| {
+                decode_measurement_state(&measurement_frame(KeyFlag::Read, measurement))
+            }),
+            [
+                Some(MeasurementState::Done),
+                Some(MeasurementState::Failed),
+                Some(MeasurementState::Started),
+                Some(MeasurementState::NotWorn)
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_no_state_from_a_frame_flagged_update() {
+        assert_eq!(
+            decode_measurement_state(&measurement_frame(KeyFlag::Update, 0xC1)),
+            None
+        );
+    }
+
+    #[test]
+    fn acknowledges_a_measurement_state() {
+        assert!(is_acknowledged_push(&frame(
+            0x01,
+            0x02,
+            0x36,
             KeyFlag::Read
         )));
     }
