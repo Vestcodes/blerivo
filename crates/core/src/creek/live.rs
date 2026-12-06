@@ -17,6 +17,8 @@ const HRV_FIELD: u32 = 7;
 const STRESS_FIELD: u32 = 8;
 const TRANSFER_DIRECTION_FIELD: u32 = 1;
 const MEASURE_KIND_FIELD: u32 = 2;
+/// Protobuf leaves out a field holding its default, so a missing kind is code 0, heart rate.
+const PROTOBUF_DEFAULT: u64 = 0;
 const MEASURE_OPERATION_FIELD: u32 = 3;
 const MEASURE_VALUE_FIELD: u32 = 4;
 const MEASURE_TIME_FIELD: u32 = 5;
@@ -189,7 +191,9 @@ pub fn decode_realtime_totals(payload: &[u8]) -> Result<RealtimeTotals, Error> {
 pub fn decode_measure_result(payload: &[u8]) -> Result<MeasureResult, Error> {
     let fields = decode_fields(payload)?;
     Ok(MeasureResult {
-        health: MeasuredHealth::from(required_number::<u64>(&fields, MEASURE_KIND_FIELD)?),
+        health: MeasuredHealth::from(
+            optional_number::<u64>(&fields, MEASURE_KIND_FIELD)?.unwrap_or(PROTOBUF_DEFAULT),
+        ),
         value: optional_number(&fields, MEASURE_VALUE_FIELD)?,
         measured_at: optional_number(&fields, MEASURE_TIME_FIELD)?,
         status: optional_number::<u64>(&fields, MEASURE_STATUS_FIELD)?.map(MeasureStatus::from),
@@ -337,10 +341,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_measurement_without_its_kind() {
+    fn reads_a_measurement_without_its_kind_as_heart_rate() {
         assert_eq!(
-            decode_measure_result(&[0x20, 0x60]),
-            Err(Error::MissingField { number: 2 })
+            decode_measure_result(&[0x20, 0x60]).map(|result| result.health),
+            Ok(MeasuredHealth::HeartRate)
         );
     }
 
