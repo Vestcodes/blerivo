@@ -22,6 +22,8 @@ pub enum Error {
     BindRefused { outcome: BindOutcome },
     TransferSizeTooSmall { transfer_size: u32 },
     ClockRejected { code: u8 },
+    NotWorn,
+    MeasurementFailed,
 }
 
 impl fmt::Display for Error {
@@ -102,6 +104,8 @@ impl fmt::Display for Error {
                     "the watch rejected the clock with result code {code}"
                 )
             }
+            Error::NotWorn => write!(formatter, "the watch is not worn"),
+            Error::MeasurementFailed => write!(formatter, "the watch could not measure"),
         }
     }
 }

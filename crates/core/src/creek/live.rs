@@ -15,7 +15,9 @@ const DISTANCE_FIELD: u32 = 5;
 const SPO2_FIELD: u32 = 6;
 const HRV_FIELD: u32 = 7;
 const STRESS_FIELD: u32 = 8;
+const TRANSFER_DIRECTION_FIELD: u32 = 1;
 const MEASURE_KIND_FIELD: u32 = 2;
+const MEASURE_OPERATION_FIELD: u32 = 3;
 const MEASURE_VALUE_FIELD: u32 = 4;
 const MEASURE_TIME_FIELD: u32 = 5;
 const MEASURE_STATUS_FIELD: u32 = 6;
@@ -34,6 +36,12 @@ const SECOND_FIELD: u32 = 6;
 const PULSE_FIELD: u32 = 7;
 const SYSTOLIC_FIELD: u32 = 8;
 const DIASTOLIC_FIELD: u32 = 9;
+const APP_DIRECTION: u64 = 1;
+const HEART_RATE_HEALTH: u64 = 0;
+const START_MEASURE: u64 = 0;
+const STOP_MEASURE: u64 = 2;
+const INQUIRE_MEASURE: u64 = 3;
+const NO_READING: u32 = 0;
 
 /// Today's live totals; the app shows no units for any of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +111,14 @@ pub struct MeasureResult {
     pub pulse_bpm: Option<u32>,
 }
 
+impl MeasureResult {
+    /// `value` as beats per minute, the reading Creek's own app shows; 0 or above 255 is none.
+    pub fn heart_rate_bpm(&self) -> Option<u8> {
+        let value = self.value.filter(|value| *value != NO_READING)?;
+        u8::try_from(value).ok()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BloodPressureRecord {
     pub at: LocalDateTime,
@@ -120,6 +136,29 @@ pub struct BloodPressurePage {
 
 pub fn realtime_request(sequence: Sequence) -> Vec<u8> {
     inquiry(sequence, HEALTH_REALTIME)
+}
+
+/// Starts a one-key heart-rate measurement; the watch answers every measure request with a measure result.
+pub fn heart_rate_start_request(sequence: Sequence) -> Vec<u8> {
+    heart_rate_measure_request(sequence, START_MEASURE)
+}
+
+/// Polls the running heart-rate measurement.
+pub fn heart_rate_inquiry_request(sequence: Sequence) -> Vec<u8> {
+    heart_rate_measure_request(sequence, INQUIRE_MEASURE)
+}
+
+pub fn heart_rate_stop_request(sequence: Sequence) -> Vec<u8> {
+    heart_rate_measure_request(sequence, STOP_MEASURE)
+}
+
+/// The app direction, the heart-rate health type and the operation, each written even when 0.
+fn heart_rate_measure_request(sequence: Sequence, operation: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    encode_varint_field(TRANSFER_DIRECTION_FIELD, APP_DIRECTION, &mut body);
+    encode_varint_field(MEASURE_KIND_FIELD, HEART_RATE_HEALTH, &mut body);
+    encode_varint_field(MEASURE_OPERATION_FIELD, operation, &mut body);
+    request(sequence, HEALTH_MEASURE, &body)
 }
 
 pub fn blood_pressure_page_request(
@@ -200,6 +239,53 @@ mod tests {
             realtime_request(Sequence::default())[4..],
             [0x02, 0x44, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01]
         );
+    }
+
+    #[test]
+    fn starts_a_heart_rate_measurement_from_the_app() {
+        assert_eq!(
+            heart_rate_start_request(Sequence::default())[4..],
+            [
+                0x00, 0x36, 0x11, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00, 0x18, 0x00
+            ]
+        );
+    }
+
+    #[test]
+    fn polls_the_heart_rate_measurement_with_inquire() {
+        assert_eq!(
+            heart_rate_inquiry_request(Sequence::default())[BODY_START..],
+            [0x08, 0x01, 0x10, 0x00, 0x18, 0x03]
+        );
+    }
+
+    #[test]
+    fn stops_the_heart_rate_measurement() {
+        assert_eq!(
+            heart_rate_stop_request(Sequence::default())[BODY_START..],
+            [0x08, 0x01, 0x10, 0x00, 0x18, 0x02]
+        );
+    }
+
+    #[test]
+    fn reads_the_heart_rate_from_the_result_value() {
+        let result = decode_measure_result(&[0x10, 0x00, 0x20, 0x48, 0x30, 0x02, 0x40, 0x50]);
+
+        assert_eq!(result.map(|result| result.heart_rate_bpm()), Ok(Some(72)));
+    }
+
+    #[test]
+    fn gives_no_heart_rate_for_a_zero_value() {
+        let result = decode_measure_result(&[0x10, 0x00, 0x20, 0x00, 0x30, 0x02]);
+
+        assert_eq!(result.map(|result| result.heart_rate_bpm()), Ok(None));
+    }
+
+    #[test]
+    fn gives_no_heart_rate_above_255() {
+        let result = decode_measure_result(&[0x10, 0x00, 0x20, 0x80, 0x02, 0x30, 0x02]);
+
+        assert_eq!(result.map(|result| result.heart_rate_bpm()), Ok(None));
     }
 
     #[test]
