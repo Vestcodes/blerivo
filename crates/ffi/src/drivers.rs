@@ -306,7 +306,6 @@ impl WatchSession {
 
     #[uniffi::constructor]
     pub fn sma(settings: SyncSettings, saved_state: Option<Vec<u8>>) -> Result<Self, SessionError> {
-        settings.require_history()?;
         let (pairing, last_activity) =
             match read_saved_state(saved_state, sma::SyncState::from_saved_state)? {
                 Some(state) => (sma::Pairing::LogIn(state.watch), state.last_activity),
@@ -318,7 +317,10 @@ impl WatchSession {
             pairing,
             last_activity,
         };
-        Ok(Self::driving(sma::SmaSession::new(config)))
+        Ok(Self::driving(match settings.live() {
+            None => sma::SmaSession::new(config),
+            Some(live) => sma::SmaSession::live(config, live)?,
+        }))
     }
 
     /// An unbound watch is bound with its `bluetooth_address`.
@@ -497,14 +499,16 @@ impl WatchSession {
         saved_state: Option<Vec<u8>>,
         user_id: Vec<u8>,
     ) -> Result<Self, SessionError> {
-        settings.require_history()?;
         refuse_saved_state(saved_state)?;
         let config = creek::SessionConfig {
             now: settings.local_now(),
             offset: settings.offset(),
             user_id: creek::UserId(user_id),
         };
-        Ok(Self::driving(creek::CreekSession::new(config)))
+        Ok(Self::driving(match settings.live() {
+            None => creek::CreekSession::new(config),
+            Some(live) => creek::CreekSession::live(config, live)?,
+        }))
     }
 
     #[uniffi::constructor]
@@ -824,6 +828,25 @@ mod tests {
     }
 
     #[test]
+    fn starts_an_sma_live_heart_rate_by_subscribing_to_its_replies() {
+        let settings = SyncSettings {
+            live_measurement: Some(LiveMeasurement::HeartRate),
+            ..SETTINGS
+        };
+
+        assert_eq!(
+            first_request(
+                WatchSession::sma(settings, None),
+                on(
+                    NORDIC_UART_SERVICE,
+                    &[NORDIC_UART_WRITE, NORDIC_UART_NOTIFY]
+                )
+            ),
+            Ok(Some(subscribe(NORDIC_UART_SERVICE, NORDIC_UART_NOTIFY)))
+        );
+    }
+
+    #[test]
     fn refuses_an_eastapex_live_measurement_it_cannot_stream() {
         let settings = SyncSettings {
             live_measurement: Some(LiveMeasurement::Activity),
@@ -1005,6 +1028,25 @@ mod tests {
             Ok(Some(subscribe(
                 "00006006-0000-1000-8000-00805f9b34fb",
                 "00008002-0000-1000-8000-00805f9b34fb"
+            )))
+        );
+    }
+
+    #[test]
+    fn starts_a_creek_live_heart_rate_by_subscribing_to_its_replies() {
+        let settings = SyncSettings {
+            live_measurement: Some(LiveMeasurement::HeartRate),
+            ..SETTINGS
+        };
+
+        assert_eq!(
+            first_request(
+                WatchSession::creek(settings, None, b"user-1".to_vec()),
+                on("0FF0", &["0001", "0002"])
+            ),
+            Ok(Some(subscribe(
+                "00000ff0-0000-1000-8000-00805f9b34fb",
+                "00000002-0000-1000-8000-00805f9b34fb"
             )))
         );
     }

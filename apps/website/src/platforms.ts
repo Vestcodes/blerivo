@@ -25,7 +25,7 @@ export const platforms: Platform[] = [
     name: 'SMA',
     foundIn: 'boAt Wave, Lunar, Ultima and other lines',
     syncs: ['Steps', 'Distance', 'Active energy', 'Sleep', 'Heart rate', 'Blood pressure', 'Temperature', 'SpO2', 'Stress', 'Heart rate variability'],
-    streams: [],
+    streams: ['Heart rate'],
   },
   {
     name: 'ZH NavPlus',
@@ -125,6 +125,6 @@ export const platforms: Platform[] = [
     name: 'Creek',
     foundIn: 'some newer Noise watches',
     syncs: ['Heart rate', 'Resting heart rate', 'Stress', 'SpO2', 'Sleep', 'Steps', 'Distance', 'Active energy', 'HRV', 'Respiratory rate', 'Skin temperature', 'Blood pressure'],
-    streams: [],
+    streams: ['Heart rate'],
   },
 ];

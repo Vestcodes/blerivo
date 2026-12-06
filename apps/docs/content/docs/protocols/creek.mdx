@@ -21,9 +21,16 @@ Found in some newer Noise watches. Brand names describe compatibility only.
 - Skin temperature
 - Blood pressure
 
+## What it streams
+
+- Heart rate
+
 ## How a sync runs
 
 Bind, read the device info and transfer size, set the clock, then pull heart rate, stress, SpO2, sleep, activity, HRV, respiratory rate and body temperature in turn, then the stored blood pressure records page by page.
+
+A live session runs the same steps up to the clock, then starts a one-key heart-rate measurement and polls it once a
+second. Each RESULT gives a heart rate dated by the clock. Stopping sends STOP and finishes once the watch answers it.
 
 ## Constructor
 
@@ -37,7 +44,11 @@ Besides `settings` and `saved_state`:
 
 ## Limits
 
-- Live mode is not supported: every `live_measurement` fails with `UnsupportedMeasurement`. The facts give no unit for the live totals reply or for the value of a one-key measurement result, no code for the start, stop or direction fields of the one-key measurement request, and no interval for polling the totals.
+- Live mode streams only heart rate. Every other measurement fails with `UnsupportedMeasurement`, as the facts give no unit for the other one-key results or the live totals.
+- The heart rate is the result's `value`, which Creek's own app shows, read as beats per minute. The facts name no unit, and leave open what `pulseRateValue` holds. A value of 0 is skipped.
+- Only a RESULT gives a reading. The session keeps polling after it, as the vendor does, so a watch that holds its result sends it again each second. The result's own time is not read, as its encoding is unknown.
+- The vendor app stops 20 s after the start once a result came, or after 60 s without one. The session leaves that to the app, which calls `stop()`.
+- NO_WEAR or FAIL sends STOP, and the session fails once the watch answers it.
 - Distance and active energy come from each 15-minute activity item, in metres and joules. The day totals are not emitted, as the items already sum to them.
 - The resting heart rate is the one in each heart rate day head and covers that whole day. A value of 0 is read as none.
 - Each sync reads the whole stored history again, so merge the samples to drop repeats.
