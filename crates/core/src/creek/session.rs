@@ -5,14 +5,19 @@ use super::samples::blood_pressure_sample;
 use super::sync::{HealthSync, Taken};
 use super::{
     BINDING, BLOOD_PRESSURE, BindOutcome, BloodPressurePage, CONNECT_STATUS, DEVICE, Error, HEALTH,
-    HEALTH_SYNC, Message, MessageAssembler, PendingSize, Sequence, SyncChunk, SyncType, TIME,
-    WatchTime, bind_request, blood_pressure_page_request, decode_bind_reply,
-    decode_blood_pressure_page, decode_health_support, decode_pending_size, decode_sync_chunk,
-    decode_transfer_size, device_info_request, health_support_request, pending_size_request,
-    set_time_request, sync_end_request, sync_start_request, transfer_size_request,
+    HEALTH_MEASURE, HEALTH_SYNC, MeasureResult, MeasureStatus, Message, MessageAssembler,
+    PendingSize, Sequence, SyncChunk, SyncType, TIME, WatchTime, bind_request,
+    blood_pressure_page_request, decode_bind_reply, decode_blood_pressure_page,
+    decode_health_support, decode_measure_result, decode_pending_size, decode_sync_chunk,
+    decode_transfer_size, device_info_request, health_support_request, heart_rate_inquiry_request,
+    heart_rate_start_request, heart_rate_stop_request, pending_size_request, set_time_request,
+    sync_end_request, sync_start_request, transfer_size_request,
 };
-use crate::readings::Sample;
-use crate::session::{Characteristic, Event, Progress, Request, Session, SessionError, TimerId};
+use crate::readings::{Measurement, Sample};
+use crate::session::{
+    Characteristic, Clock, Event, LiveMeasurement, LiveSettings, Progress, Request, Session,
+    SessionError, TimerId, UnsupportedMeasurement,
+};
 use crate::time::{LocalDateTime, UtcOffset};
 
 const SUCCESS: u8 = 0;
@@ -24,6 +29,10 @@ const PAGES_PER_REQUEST: u32 = 1;
 const BLOOD_PRESSURE_TIMEOUT_MS: u32 = 5_000;
 /// Page n runs timer n + 1, so a timer left from an answered page is told apart.
 const FIRST_BLOOD_PRESSURE_TIMER: u32 = 1;
+/// Blood pressure pages take the timers from 1, so polling takes 0.
+const POLL_TIMER: TimerId = TimerId(0);
+/// The vendor SDK inquires at most once a second.
+const POLL_INTERVAL_MS: u32 = 1_000;
 
 /// The app's user id; the watch keeps the id it was bound with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,11 +50,19 @@ pub struct SessionConfig {
 }
 
 /// One Creek sync: bind, read the device info and transfer size, set the clock, then read heart rate, stress, SpO2, sleep and
-/// activity history from its start, and last the paged blood pressure history.
+/// activity history from its start, and last the paged blood pressure history; or measure heart rate until stopped.
 pub struct CreekSession {
     config: SessionConfig,
+    purpose: Purpose,
     replies: MessageAssembler,
     step: Step,
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    History,
+    /// The clock dates each heart rate, as the result's time encoding is unknown.
+    LiveHeartRate(Clock),
 }
 
 enum Step {
@@ -64,6 +81,12 @@ enum Stage {
     Syncing(HealthSync),
     /// The stored blood pressure history is paged separately, after the other histories; the page asked is held.
     ReadingBloodPressure(u32),
+    /// A START or INQUIRE waits for its measure result.
+    Measuring(Clock),
+    /// The poll timer runs; a measure result now is one the watch sent on its own, which the vendor only logs.
+    AwaitingPoll(Clock),
+    /// STOP waits for its answer; then a measurement the watch could not take fails the session.
+    Closing(Option<Error>),
 }
 
 type Advance = Result<(Step, Progress), SessionError>;
@@ -72,8 +95,20 @@ impl CreekSession {
     pub fn new(config: SessionConfig) -> Self {
         CreekSession {
             config,
+            purpose: Purpose::History,
             replies: MessageAssembler::default(),
             step: Step::AwaitingServices,
+        }
+    }
+
+    /// Measures heart rate after the same handshake, polling once a second until stopped; nothing else streams.
+    pub fn live(config: SessionConfig, live: LiveSettings) -> Result<Self, UnsupportedMeasurement> {
+        match live.measurement {
+            LiveMeasurement::HeartRate => Ok(CreekSession {
+                purpose: Purpose::LiveHeartRate(live.clock),
+                ..Self::new(config)
+            }),
+            unsupported => Err(UnsupportedMeasurement(unsupported)),
         }
     }
 
@@ -103,7 +138,7 @@ impl CreekSession {
                 characteristic,
                 value,
             } if link.carries_replies(characteristic) => self.join_packet(link, stage, &value),
-            Event::TimerFired(timer) => Ok(time_out_blood_pressure(link, stage, timer)),
+            Event::TimerFired(timer) => take_timer(link, stage, timer),
             _ => unchanged(Step::Linked(link, stage)),
         }
     }
@@ -129,7 +164,7 @@ impl CreekSession {
                 let transfer_size = decode_transfer_size(&message.payload)?;
                 self.set_clock(link.with_transfer_size(transfer_size)?)
             }
-            Stage::SettingClock if message.command == TIME => clock_set(link, message.code),
+            Stage::SettingClock if message.command == TIME => self.clock_set(link, message.code),
             Stage::ReadingHealthSupport if message.command == HEALTH => {
                 self.read_pending_size(link, &decode_health_support(&message.payload)?)
             }
@@ -145,7 +180,29 @@ impl CreekSession {
                     page_index,
                     &decode_blood_pressure_page(&message.payload)?,
                 ),
+            Stage::Measuring(clock) if message.command == HEALTH_MEASURE => {
+                take_measurement(link, clock, &decode_measure_result(&message.payload)?)
+            }
+            Stage::Closing(failure) if message.command == HEALTH_MEASURE => closed(failure),
             stage => unchanged(Step::Linked(link, stage)),
+        }
+    }
+
+    /// The watch answers the clock with the header's result code alone; NoiseFit fails on anything but success.
+    fn clock_set(&self, link: Link, code: u8) -> Advance {
+        if code == SUCCESS {
+            self.start(link)
+        } else {
+            Err(Error::ClockRejected { code }.into())
+        }
+    }
+
+    fn start(&self, link: Link) -> Advance {
+        match self.purpose {
+            Purpose::History => sending(link, Stage::ReadingHealthSupport, health_support_request),
+            Purpose::LiveHeartRate(clock) => {
+                sending(link, Stage::Measuring(clock), heart_rate_start_request)
+            }
         }
     }
 
@@ -211,6 +268,18 @@ impl Session for CreekSession {
         self.step = step;
         Ok(progress)
     }
+
+    /// A heart-rate measurement closes once the watch answers its STOP; anything else ends at once.
+    fn stop(&mut self) -> Result<Progress, SessionError> {
+        match std::mem::replace(&mut self.step, Step::Finished) {
+            Step::Linked(link, Stage::Measuring(_) | Stage::AwaitingPoll(_)) => {
+                let (step, progress) = close(link, None)?;
+                self.step = step;
+                Ok(progress)
+            }
+            _ => Ok(finished()),
+        }
+    }
 }
 
 /// NoiseFit finishes pairing on SUCCESS or BOUND and fails it on FAILED or NEED_CHARGING; other flags are not final.
@@ -226,15 +295,6 @@ fn bound(link: Link, outcome: BindOutcome) -> Advance {
         | BindOutcome::SaveData
         | BindOutcome::Account
         | BindOutcome::Other(_) => unchanged(Step::Linked(link, Stage::Binding)),
-    }
-}
-
-/// The watch answers the clock with the header's result code alone; NoiseFit fails on anything but success.
-fn clock_set(link: Link, code: u8) -> Advance {
-    if code == SUCCESS {
-        sending(link, Stage::ReadingHealthSupport, health_support_request)
-    } else {
-        Err(Error::ClockRejected { code }.into())
     }
 }
 
@@ -300,13 +360,64 @@ fn blood_pressure_timer(page_index: u32) -> TimerId {
     TimerId(FIRST_BLOOD_PRESSURE_TIMER.saturating_add(page_index))
 }
 
-/// Ends the sync when the timer of the page still waited for fires; any other timer is stale.
-fn time_out_blood_pressure(link: Link, stage: Stage, timer: TimerId) -> (Step, Progress) {
+/// The timer of the page still waited for ends the sync, the poll timer inquires again; any other timer is stale.
+fn take_timer(link: Link, stage: Stage, timer: TimerId) -> Advance {
     match stage {
         Stage::ReadingBloodPressure(page_index) if timer == blood_pressure_timer(page_index) => {
-            (Step::Finished, finished())
+            Ok((Step::Finished, finished()))
         }
-        stage => (Step::Linked(link, stage), Progress::default()),
+        Stage::AwaitingPoll(clock) if timer == POLL_TIMER => {
+            sending(link, Stage::Measuring(clock), heart_rate_inquiry_request)
+        }
+        stage => unchanged(Step::Linked(link, stage)),
+    }
+}
+
+/// The vendor SDK polls on after a RESULT, and sends STOP before it fails on NO_WEAR or FAIL.
+fn take_measurement(link: Link, clock: Clock, result: &MeasureResult) -> Advance {
+    match result.status {
+        Some(MeasureStatus::NotWorn) => close(link, Some(Error::NotWorn)),
+        Some(MeasureStatus::Failed) => close(link, Some(Error::MeasurementFailed)),
+        Some(MeasureStatus::Result) => {
+            let samples = result
+                .heart_rate_bpm()
+                .map(|bpm| heart_rate_sample(bpm, clock))
+                .into_iter()
+                .collect();
+            poll_later(link, clock, samples)
+        }
+        Some(MeasureStatus::Measuring | MeasureStatus::Other(_)) | None => {
+            poll_later(link, clock, Vec::new())
+        }
+    }
+}
+
+fn poll_later(link: Link, clock: Clock, samples: Vec<Sample>) -> Advance {
+    let poll = Request::StartTimer {
+        id: POLL_TIMER,
+        milliseconds: POLL_INTERVAL_MS,
+    };
+    let step = Step::Linked(link, Stage::AwaitingPoll(clock));
+    Ok((step, sampling(vec![poll], samples)))
+}
+
+fn heart_rate_sample(bpm: u8, clock: Clock) -> Sample {
+    let now = clock();
+    Sample {
+        start: now,
+        end: now,
+        measurement: Measurement::HeartRate { bpm },
+    }
+}
+
+fn close(link: Link, failure: Option<Error>) -> Advance {
+    sending(link, Stage::Closing(failure), heart_rate_stop_request)
+}
+
+fn closed(failure: Option<Error>) -> Advance {
+    match failure {
+        Some(error) => Err(error.into()),
+        None => Ok((Step::Finished, finished())),
     }
 }
 
@@ -351,7 +462,7 @@ fn finished() -> Progress {
 mod tests {
     use super::super::BloodPressureRecord;
     use super::*;
-    use crate::readings::{Measurement, SleepStage};
+    use crate::readings::SleepStage;
     use crate::session::Uuid;
     use crate::time::UnixSeconds;
 
@@ -1211,6 +1322,276 @@ mod tests {
                 ],
             ]
             .concat())
+        );
+    }
+
+    const LIVE_CLOCK_SECONDS: u32 = 1_796_000_000;
+    const START_HEART_RATE_MEASURE: [u8; 17] = [
+        0xC1, 0x04, 0x01, 0x01, 0x00, 0x36, 0x11, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x00,
+    ];
+    const INQUIRE_HEART_RATE_MEASURE: [u8; 17] = [
+        0xC1, 0x05, 0x01, 0x01, 0x00, 0x36, 0x11, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x03,
+    ];
+    const STOP_HEART_RATE_MEASURE: [u8; 17] = [
+        0xC1, 0x05, 0x01, 0x01, 0x00, 0x36, 0x11, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x02,
+    ];
+    /// Status MEASURING, with an interim value of 72.
+    const MEASURING_72: [u8; 23] = [
+        0xC1, 0x04, 0x01, 0x01, 0x00, 0x36, 0x15, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x03, 0x20, 0x48, 0x30, 0x00, 0xAB, 0xCD,
+    ];
+    const RESULT_72: [u8; 23] = [
+        0xC1, 0x05, 0x01, 0x01, 0x00, 0x36, 0x15, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x03, 0x20, 0x48, 0x30, 0x02, 0xAB, 0xCD,
+    ];
+    const NOT_WORN: [u8; 21] = [
+        0xC1, 0x04, 0x01, 0x01, 0x00, 0x36, 0x13, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x00, 0x30, 0x01, 0xAB, 0xCD,
+    ];
+    const MEASUREMENT_FAILED: [u8; 21] = [
+        0xC1, 0x04, 0x01, 0x01, 0x00, 0x36, 0x13, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x00, 0x30, 0x03, 0xAB, 0xCD,
+    ];
+    const STOPPED: [u8; 21] = [
+        0xC1, 0x05, 0x01, 0x01, 0x00, 0x36, 0x13, 0x00, 0x00, 0x00, 0x00, 0x08, 0x01, 0x10, 0x00,
+        0x18, 0x02, 0x30, 0x00, 0xAB, 0xCD,
+    ];
+
+    fn live_clock() -> UnixSeconds {
+        UnixSeconds(LIVE_CLOCK_SECONDS)
+    }
+
+    fn live_session(measurement: LiveMeasurement) -> Result<CreekSession, UnsupportedMeasurement> {
+        let live = LiveSettings {
+            measurement,
+            clock: live_clock,
+        };
+        CreekSession::live(config(), live)
+    }
+
+    /// A live heart-rate session as the clock is answered, before START goes out.
+    fn clock_set_live_session() -> CreekSession {
+        let mut session = live_session(LiveMeasurement::HeartRate).expect("heart rate streams");
+        let connected = Event::Connected {
+            characteristics: vec![COMMANDS, REPLIES],
+        };
+        for event in [
+            connected,
+            notified(&BOUND_REPLY),
+            notified(&DEVICE_INFO),
+            notified(&TRANSFER_SIZE),
+        ] {
+            session.handle(event).expect("the handshake goes through");
+        }
+        session
+    }
+
+    /// A live heart-rate session whose START has gone out.
+    fn measuring_session() -> CreekSession {
+        let mut session = clock_set_live_session();
+        session
+            .handle(notified(&clock_reply(0)))
+            .expect("the clock is set");
+        session
+    }
+
+    /// A live heart-rate session whose poll timer runs after a MEASURING reply.
+    fn polling_session() -> CreekSession {
+        let mut session = measuring_session();
+        session
+            .handle(notified(&MEASURING_72))
+            .expect("the reply is read");
+        session
+    }
+
+    fn poll_timer_fired() -> Event {
+        Event::TimerFired(POLL_TIMER)
+    }
+
+    #[test]
+    fn starts_a_heart_rate_measurement_once_the_clock_is_set() {
+        let mut session = clock_set_live_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&clock_reply(0)))
+                .map(|progress| progress.requests)
+                .ok(),
+            Some(vec![write(&START_HEART_RATE_MEASURE)])
+        );
+    }
+
+    #[test]
+    fn waits_a_second_after_each_measure_result_before_polling() {
+        let mut session = measuring_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&MEASURING_72))
+                .map(|progress| progress.requests)
+                .ok(),
+            Some(vec![Request::StartTimer {
+                id: POLL_TIMER,
+                milliseconds: 1_000
+            }])
+        );
+    }
+
+    #[test]
+    fn inquires_when_the_poll_timer_fires() {
+        let mut session = polling_session();
+
+        assert_eq!(
+            session
+                .handle(poll_timer_fired())
+                .map(|progress| progress.requests)
+                .ok(),
+            Some(vec![write(&INQUIRE_HEART_RATE_MEASURE)])
+        );
+    }
+
+    #[test]
+    fn dates_a_measured_heart_rate_by_the_clock() {
+        let mut session = measuring_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&RESULT_72))
+                .map(|progress| progress.samples)
+                .ok(),
+            Some(vec![Sample {
+                start: live_clock(),
+                end: live_clock(),
+                measurement: Measurement::HeartRate { bpm: 72 },
+            }])
+        );
+    }
+
+    #[test]
+    fn gives_no_heart_rate_before_the_result() {
+        let mut session = measuring_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&MEASURING_72))
+                .map(|progress| progress.samples)
+                .ok(),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn ignores_a_measure_result_the_watch_sends_while_the_poll_timer_runs() {
+        let mut session = polling_session();
+
+        assert_eq!(
+            session.handle(notified(&RESULT_72)).ok(),
+            Some(Progress::default())
+        );
+    }
+
+    #[test]
+    fn sends_stop_when_the_watch_is_not_worn() {
+        let mut session = measuring_session();
+
+        assert_eq!(
+            session
+                .handle(notified(&NOT_WORN))
+                .map(|progress| progress.requests)
+                .ok(),
+            Some(vec![write(&STOP_HEART_RATE_MEASURE)])
+        );
+    }
+
+    #[test]
+    fn fails_as_not_worn_once_the_watch_answers_the_stop() {
+        let mut session = measuring_session();
+        session
+            .handle(notified(&NOT_WORN))
+            .expect("the stop goes out");
+
+        assert_eq!(
+            creek_error(session.handle(notified(&STOPPED))),
+            Some(Error::NotWorn)
+        );
+    }
+
+    #[test]
+    fn fails_a_measurement_the_watch_could_not_take_once_it_answers_the_stop() {
+        let mut session = measuring_session();
+        session
+            .handle(notified(&MEASUREMENT_FAILED))
+            .expect("the stop goes out");
+
+        assert_eq!(
+            creek_error(session.handle(notified(&STOPPED))),
+            Some(Error::MeasurementFailed)
+        );
+    }
+
+    #[test]
+    fn sends_stop_once_stopped_while_measuring() {
+        let mut session = measuring_session();
+
+        assert_eq!(
+            session.stop().map(|progress| progress.requests).ok(),
+            Some(vec![write(&STOP_HEART_RATE_MEASURE)])
+        );
+    }
+
+    #[test]
+    fn stays_open_until_the_watch_answers_the_stop() {
+        let mut session = polling_session();
+
+        assert_eq!(
+            session.stop().map(|progress| progress.finished).ok(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn finishes_once_the_watch_answers_the_stop() {
+        let mut session = polling_session();
+        session.stop().expect("the stop goes out");
+
+        assert_eq!(
+            session
+                .handle(notified(&STOPPED))
+                .map(|progress| progress.finished)
+                .ok(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn ignores_the_poll_timer_once_stopped() {
+        let mut session = polling_session();
+        session.stop().expect("the stop goes out");
+
+        assert_eq!(
+            session.handle(poll_timer_fired()).ok(),
+            Some(Progress::default())
+        );
+    }
+
+    #[test]
+    fn finishes_at_once_when_stopped_before_measuring() {
+        let mut session = live_session(LiveMeasurement::HeartRate).expect("heart rate streams");
+
+        assert_eq!(
+            session.stop().map(|progress| progress.finished).ok(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn refuses_a_live_measurement_creek_cannot_stream() {
+        assert_eq!(
+            live_session(LiveMeasurement::OxygenSaturation).err(),
+            Some(UnsupportedMeasurement(LiveMeasurement::OxygenSaturation))
         );
     }
 }

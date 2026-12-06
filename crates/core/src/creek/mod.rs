@@ -31,7 +31,9 @@ pub use health::{
 pub use live::{
     BLOOD_PRESSURE, BloodPressurePage, BloodPressureRecord, HEALTH_MEASURE, HEALTH_REALTIME,
     MeasureResult, MeasureStatus, MeasuredHealth, RealtimeTotals, blood_pressure_page_request,
-    decode_blood_pressure_page, decode_measure_result, decode_realtime_totals, realtime_request,
+    decode_blood_pressure_page, decode_measure_result, decode_realtime_totals,
+    heart_rate_inquiry_request, heart_rate_start_request, heart_rate_stop_request,
+    realtime_request,
 };
 pub use records::{
     ActivityHead, ActivityItem, BodyTemperatureItem, DayHead, HeartRateHead, HeartRateZone,
