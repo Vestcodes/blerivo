@@ -7,7 +7,7 @@ Flutter bindings for the Blerivo Rust core, generated with
 ## Install
 
 ```bash
-flutter pub add blerivo:0.1.0-dev.4
+flutter pub add blerivo:0.1.0-dev.5
 ```
 
 The app build compiles the Rust core, so install Rust through [rustup](https://rustup.rs) first.
