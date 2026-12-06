@@ -1,6 +1,6 @@
 name: blerivo
 description: Open wearable connectivity for Flutter, backed by the Blerivo Rust core.
-version: 0.1.0-dev.4
+version: 0.1.0-dev.5
 repository: https://github.com/Vestcodes/blerivo
 
 environment:

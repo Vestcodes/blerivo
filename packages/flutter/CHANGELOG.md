@@ -1,3 +1,7 @@
+## 0.1.0-dev.5
+
+- No API changes; SMA and Creek watches stream heart rate live.
+
 ## 0.1.0-dev.4
 
 - No API changes; React Native gains a WebAssembly build for the web.
