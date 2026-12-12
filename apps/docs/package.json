@@ -15,11 +15,11 @@
     "postinstall": "fumadocs-mdx"
   },
   "dependencies": {
-    "fumadocs-core": "16.19.8",
-    "fumadocs-mdx": "15.6.4",
-    "fumadocs-ui": "16.19.8",
+    "fumadocs-core": "16.20.1",
+    "fumadocs-mdx": "16.0.1",
+    "fumadocs-ui": "16.20.1",
     "geist": "1.9.2",
-    "next": "16.4.6",
+    "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "unist-util-visit": "5.2.0",
@@ -32,7 +32,7 @@
     "@types/node": "^24.0.0",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
-    "shiki": "4.6.0",
+    "shiki": "4.6.1",
     "tailwindcss": "4.3.5",
     "typescript": "^6.0.3"
   }
