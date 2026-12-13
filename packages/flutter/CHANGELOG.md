@@ -1,3 +1,7 @@
+## 0.1.0-dev.6
+
+- No API changes; the iOS build links on case-insensitive disks.
+
 ## 0.1.0-dev.5
 
 - No API changes; SMA and Creek watches stream heart rate live.
