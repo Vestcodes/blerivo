@@ -1,3 +1,7 @@
+## 0.1.0-dev.7
+
+- No API changes; 0.1.0-dev.6 never reached npm, so this release carries the iOS link fix.
+
 ## 0.1.0-dev.6
 
 - No API changes; the iOS build links on case-insensitive disks.
