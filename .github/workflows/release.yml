@@ -27,7 +27,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build the xcframework
         working-directory: packages/react-native
-        run: pnpm exec ubrn build ios --config ubrn.config.yaml --release
+        run: pnpm exec ubrn build ios --config ubrn.config.yaml --release && ./rename-core-library.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios

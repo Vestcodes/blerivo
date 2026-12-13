@@ -35,6 +35,7 @@ the web build needs `wasm-bindgen`, as [CONTRIBUTING.md](../../CONTRIBUTING.md) 
 
 ```bash
 pnpm exec ubrn build ios --config ubrn.config.yaml --release
+./rename-core-library.sh
 pnpm exec ubrn build android --config ubrn.config.yaml --release
 pnpm exec ubrn build wasm2 --config ubrn.config.yaml --release
 ```
