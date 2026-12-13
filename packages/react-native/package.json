@@ -34,7 +34,7 @@
     "react-native": "*"
   },
   "devDependencies": {
-    "react-native": "0.88.1",
+    "react-native": "0.89.0",
     "typescript": "^6.0.3"
   },
   "files": [
