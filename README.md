@@ -14,4 +14,4 @@ pnpm run ci
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the repository layout and the rules for protocol work.
 
-Apache-2.0. A Vestcodes project.
+Apache-2.0. Built and maintained by [Vestcodes](https://www.vestcodes.com).
