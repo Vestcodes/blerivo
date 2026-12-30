@@ -1,3 +1,7 @@
+## 0.1.0-dev.7
+
+- No API changes; iOS apps build, and iOS and Android apps contain the Rust library.
+
 ## 0.1.0-dev.6
 
 - No API changes; the iOS build links on case-insensitive disks.
