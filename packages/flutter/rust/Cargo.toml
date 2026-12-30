@@ -1,5 +1,5 @@
 [package]
-name = "blerivo-flutter"
+name = "blerivo_flutter"
 version = "0.0.0"
 description = "Flutter bindings for blerivo-core"
 edition = "2021"

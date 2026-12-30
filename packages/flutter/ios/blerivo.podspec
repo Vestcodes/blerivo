@@ -12,7 +12,8 @@ Open wearable connectivity, backed by the Blerivo Rust core.
   s.homepage         = 'https://github.com/Vestcodes/Blerivo'
   s.license          = { :type => 'Apache-2.0' }
   s.author           = { 'Vestcodes' => 'https://github.com/Vestcodes' }
-  s.module_name      = 'blerivo'
+  # Dart opens blerivo_flutter.framework, and the framework takes the module's name.
+  s.module_name      = 'blerivo_flutter'
 
   # This will ensure the source files in Classes/ are included in the native
   # builds of apps using this FFI plugin. Podspec does not support relative
@@ -35,12 +36,12 @@ Open wearable connectivity, backed by the Blerivo Rust core.
     :input_files => ['${BUILT_PRODUCTS_DIR}/cargokit_phony'],
     # Let XCode know that the static library referenced in -force_load below is
     # created by this build step.
-    :output_files => ["${PODS_CONFIGURATION_BUILD_DIR}/blerivo/libblerivo_flutter.a"],
+    :output_files => ["${PODS_CONFIGURATION_BUILD_DIR}/blerivo_flutter/libblerivo_flutter.a"],
   }
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
     # Flutter.framework does not contain a i386 slice.
     'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386',
-    'OTHER_LDFLAGS' => '-force_load ${PODS_CONFIGURATION_BUILD_DIR}/blerivo/libblerivo_flutter.a',
+    'OTHER_LDFLAGS' => '-force_load ${PODS_CONFIGURATION_BUILD_DIR}/blerivo_flutter/libblerivo_flutter.a',
   }
 end

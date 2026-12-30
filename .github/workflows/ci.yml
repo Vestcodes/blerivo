@@ -44,7 +44,7 @@ jobs:
           channel: stable
           flutter-version: 3.47.8
       - name: Build the Rust library the tests load
-        run: cargo build -p blerivo-flutter
+        run: cargo build -p blerivo_flutter
       - name: Analyze and test
         working-directory: packages/flutter
         env:
