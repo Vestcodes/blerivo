@@ -189,7 +189,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "blerivo-flutter"
+name = "blerivo_flutter"
 version = "0.0.0"
 dependencies = [
  "blerivo-ffi",

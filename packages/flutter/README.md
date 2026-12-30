@@ -22,7 +22,7 @@ flutter_rust_bridge_codegen generate
 ## Testing on the host
 
 ```bash
-cargo build -p blerivo-flutter
+cargo build -p blerivo_flutter
 BLERIVO_FLUTTER_LIBRARY=../../target/debug/libblerivo_flutter.dylib flutter test
 ```
 
