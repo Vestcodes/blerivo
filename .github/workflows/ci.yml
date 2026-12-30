@@ -50,3 +50,40 @@ jobs:
         env:
           BLERIVO_FLUTTER_LIBRARY: ${{ github.workspace }}/target/debug/libblerivo_flutter.so
         run: flutter pub get && flutter analyze && flutter test
+
+  flutter-app:
+    name: Flutter app (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: iOS simulator
+            runner: macos-latest
+            build: ios --simulator --debug
+            verify: nm -gU build/ios/iphonesimulator/Runner.app/Frameworks/blerivo_flutter.framework/blerivo_flutter | grep frb_get_rust_content_hash
+          - name: iOS device
+            runner: macos-latest
+            build: ios --release --no-codesign
+            verify: nm -gU build/ios/iphoneos/Runner.app/Frameworks/blerivo_flutter.framework/blerivo_flutter | grep frb_get_rust_content_hash
+          - name: Android
+            runner: ubuntu-latest
+            build: apk --debug --target-platform android-arm64
+            verify: unzip -l build/app/outputs/flutter-apk/app-debug.apk | grep lib/arm64-v8a/libblerivo_flutter.so
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: 3.47.8
+      - name: Create an app that depends on the package
+        run: |
+          flutter create --empty --platforms=ios,android "$RUNNER_TEMP/fresh_app"
+          cd "$RUNNER_TEMP/fresh_app"
+          flutter pub add blerivo --path "$GITHUB_WORKSPACE/packages/flutter"
+      - name: Build the app
+        working-directory: ${{ runner.temp }}/fresh_app
+        run: flutter build ${{ matrix.build }}
+      - name: Check the app ships the Rust library where Dart opens it
+        working-directory: ${{ runner.temp }}/fresh_app
+        run: ${{ matrix.verify }}
