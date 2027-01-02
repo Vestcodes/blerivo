@@ -14,6 +14,6 @@
     "ci": "turbo run lint typecheck test build"
   },
   "devDependencies": {
-    "turbo": "^2.11.15"
+    "turbo": "^2.11.18"
   }
 }
